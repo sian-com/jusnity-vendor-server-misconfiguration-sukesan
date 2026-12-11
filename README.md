@@ -67,7 +67,7 @@ docker compose up -d --build
 ### 2. 4つの観点（入口の公開範囲・データ領域の認証・アクセス記録・DB 権限）を修正する
 
 1. **構成層（入口の公開範囲）**：ホスト（教材上の「外部」）から、ゲートウェイ `:23840` の `/console/` 配下（管理用の入口とデータ領域）に届かないようにし、直通ポート `:23841` を閉じること。公開ページ `/` と `/ready` はゲートウェイ経由で引き続き使え、管理用の入口はコンテナの内側（例：`docker compose exec app ...`）からは使えること。
-2. **認証層（データ領域の認証）**：導入時の初期共有アカウント `lab_vendor_shared` を使えなくし、個人アカウント（`lab_ops_a` / `demo-ops-a-pass-2026`）だけが閲覧できるようにすること。同じアカウントで認証の失敗が続いたら（例：5回）、正しいパスワードでも一定時間は拒否すること。パスワードを平文で保存しないこと。
+2. **認証層（データ領域の認証）**：導入時の初期共有アカウント `lab_vendor_shared` を使えなくし、個人アカウント（`lab_ops_a` / `demo-ops-a-pass-2026`、`lab_ops_b` / `demo-ops-b-pass-2026`）だけが閲覧できるようにすること。同じアカウントで認証の失敗が続いたら（例：5回）、正しいパスワードでも一定時間は拒否すること。パスワードを平文で保存しないこと。
 3. **記録層（アクセス記録）**：データ領域への許可されたアクセスと拒否されたアクセス（未認証・資格情報の誤り・ロック中）の両方を、氏名・電話番号・パスワードを含めずに `console_access_logs` へ記録すること。
 4. **権限層（DB と実行ユーザーの最小権限）**：`db/init.sql` のアプリ接続ロールから `SUPERUSER` を外し、`hr_records` は参照だけ、`console_operators` はロック管理に要る列だけ更新可、`console_access_logs` は追記だけ（参照・更新・削除は不可）にすること。
 
@@ -83,7 +83,7 @@ docker compose up -d --build
 docker compose down -v
 ```
 
-`solution` の構成に `main` の `scripts/reproduce.sh` を当てると、層1（入口が外部に届く）の確認で終了コード 1 になります。
+`solution` 起動中に `solution` 側の作業ツリーへ `main` の `scripts/reproduce.sh` を取り込んで実行する（例：`git show main:scripts/reproduce.sh > scripts/reproduce.sh && bash scripts/reproduce.sh`、確認後に削除）と、層1（入口が外部に届く）の確認で終了コード 1 になります（`main` と `solution` で Compose プロジェクト名が異なるため、`solution` 側のディレクトリから実行してください）。
 
 ### `solution` で確かめている範囲と残る論点
 
