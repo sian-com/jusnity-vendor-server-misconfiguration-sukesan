@@ -5,9 +5,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin labapp
 
 COPY main.py .
+
+# 権限層：アプリは非 root（uid 10001）で動かす
+USER 10001
 
 EXPOSE 8000
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]

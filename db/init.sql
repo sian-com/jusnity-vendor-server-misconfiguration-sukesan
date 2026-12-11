@@ -1,24 +1,35 @@
 -- 教材用の架空データ（実在の人物・企業・システムとは無関係）
--- 委託先が運用する「人事データ保管サーバー」を模した最小構成
+-- 委託先が運用する「人事データ保管サーバー」を模した最小構成（solution：多層修正済み）
 
--- 設定不備（構成・権限層）：アプリ接続ロールがスーパーユーザーのまま
-CREATE ROLE lab_console_app WITH LOGIN SUPERUSER PASSWORD 'lab_console_demo_pass';
+-- パスワードを bcrypt で保存するため pgcrypto を使う（拡張の作成は postgres が行う）
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
--- データ領域の利用者（委託先の運用担当）
--- 設定不備（認証層）：導入時の初期共有アカウントが有効なまま。パスワードは平文で保存
+-- 権限層：アプリ接続ロールは非スーパーユーザー。必要な権限だけを後で個別に与える
+CREATE ROLE lab_console_app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD 'lab_console_demo_pass';
+
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+REVOKE ALL ON DATABASE lab_hr_store FROM PUBLIC;
+GRANT CONNECT ON DATABASE lab_hr_store TO lab_console_app;
+GRANT USAGE ON SCHEMA public TO lab_console_app;
+
+-- 認証層：初期共有アカウントは無効化し、パスワードは平文で持たない
 CREATE TABLE console_operators (
-    operator_id   SERIAL PRIMARY KEY,
-    login_id      TEXT NOT NULL UNIQUE,
-    display_name  TEXT NOT NULL,
-    password      TEXT NOT NULL,
-    is_shared     BOOLEAN NOT NULL DEFAULT FALSE,
-    is_active     BOOLEAN NOT NULL DEFAULT TRUE
+    operator_id    SERIAL PRIMARY KEY,
+    login_id       TEXT NOT NULL UNIQUE,
+    display_name   TEXT NOT NULL,
+    password_hash  TEXT NOT NULL,
+    is_shared      BOOLEAN NOT NULL DEFAULT FALSE,
+    is_active      BOOLEAN NOT NULL DEFAULT TRUE,
+    failed_count   INTEGER NOT NULL DEFAULT 0,
+    locked_until   TIMESTAMPTZ,
+    last_login_at  TIMESTAMPTZ,
+    CONSTRAINT shared_account_must_be_inactive CHECK (NOT (is_shared AND is_active))
 );
 
-INSERT INTO console_operators (login_id, display_name, password, is_shared, is_active) VALUES
-    ('lab_vendor_shared', '導入時の初期共有アカウント（架空）', 'lab-initial-0000', TRUE, TRUE),
-    ('lab_ops_a', '委託先運用担当A（架空）', 'demo-ops-a-pass-2026', FALSE, TRUE),
-    ('lab_ops_b', '委託先運用担当B（架空）', 'demo-ops-b-pass-2026', FALSE, TRUE);
+INSERT INTO console_operators (login_id, display_name, password_hash, is_shared, is_active) VALUES
+    ('lab_vendor_shared', '導入時の初期共有アカウント（架空・無効化済み）', crypt('lab-initial-0000', gen_salt('bf', 8)), TRUE, FALSE),
+    ('lab_ops_a', '委託先運用担当A（架空）', crypt('demo-ops-a-pass-2026', gen_salt('bf', 8)), FALSE, TRUE),
+    ('lab_ops_b', '委託先運用担当B（架空）', crypt('demo-ops-b-pass-2026', gen_salt('bf', 8)), FALSE, TRUE);
 
 -- 人事データ（公表された9項目を架空の値で再現。※の項目は一部の人だけに入る）
 CREATE TABLE hr_records (
@@ -55,7 +66,7 @@ INSERT INTO hr_records VALUES
      '[{"from": "2020-05", "hourly_yen": 1050}, {"from": "2023-04", "hourly_yen": 1180}]',
      '2026-06: 出勤15日 計98時間', 3, '2020-05 加入 / 2026-06 喪失');
 
--- アクセス記録の表（main では用意だけされ、アプリは何も書かない）
+-- 記録層：データ領域へのアクセス記録（氏名・電話番号・パスワードは入れない）
 CREATE TABLE console_access_logs (
     log_id          BIGSERIAL PRIMARY KEY,
     occurred_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -65,3 +76,13 @@ CREATE TABLE console_access_logs (
     returned_count  INTEGER NOT NULL DEFAULT 0,
     client_addr     TEXT
 );
+
+-- 権限層：列と操作の単位で最小限だけ与える
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
+
+GRANT SELECT ON hr_records TO lab_console_app;
+GRANT SELECT (login_id, password_hash, is_active, failed_count, locked_until) ON console_operators TO lab_console_app;
+GRANT UPDATE (failed_count, locked_until, last_login_at) ON console_operators TO lab_console_app;
+GRANT INSERT (actor_login_id, endpoint_kind, decision, returned_count, client_addr) ON console_access_logs TO lab_console_app;
+GRANT USAGE ON SEQUENCE console_access_logs_log_id_seq TO lab_console_app;

@@ -1,7 +1,6 @@
-"""教材用の架空「人事データ保管サーバー」（委託先運用）。main ブランチ＝設定不備のある構成。"""
+"""教材用の架空「人事データ保管サーバー」（委託先運用）。solution ブランチ＝多層修正済み。"""
 import base64
 import binascii
-import hmac
 import os
 
 import psycopg
@@ -9,15 +8,21 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 SERVICE_ID = "jusnity-vendor-console-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
 
-app = FastAPI(title="lab vendor console (fictional)")
+# 認証層：同じアカウントで MAX_FAILED_ATTEMPTS 回続けて失敗したら LOCK_MINUTES 分ロックする
+MAX_FAILED_ATTEMPTS = 5
+LOCK_MINUTES = 15
+
+# API 仕様の自動公開（/docs・/openapi.json）は管理用の入口の手がかりになるため無効にする
+app = FastAPI(title="lab vendor console (fictional)", docs_url=None, redoc_url=None, openapi_url=None)
 
 RECORD_COLUMNS = (
     "employee_code", "full_name", "birth_date", "gender", "phone", "hire_date", "leave_date",
     "wage_history", "attendance_summary", "leave_reason_code", "social_insurance_history",
 )
+NO_STORE = {"Cache-Control": "no-store"}
 
 
 def db():
@@ -50,16 +55,18 @@ def portal():
 </body></html>"""
 
 
-# 設定不備（構成層）：管理用の入口。ゲートウェイからも直通ポートからも外部に届く
+# 管理用の入口は残すが、ゲートウェイは中継しない（構成層）。内側からだけ使う
 @app.get("/console/", response_class=HTMLResponse)
 def console_entrance():
-    return """<!doctype html>
+    return HTMLResponse(
+        """<!doctype html>
 <html lang="ja"><head><meta charset="utf-8"><title>lab 人事データ保管サーバー 管理コンソール（架空）</title></head>
 <body data-lab-page="lab-console-entrance">
 <h1>lab 人事データ保管サーバー 管理コンソール（委託先運用・架空）</h1>
-<p>データ領域：<code>/console/api/records</code>（Basic 認証）</p>
-<p>導入時の初期アカウント：<code>lab_vendor_shared</code>（初期パスワードは導入手順書を参照）</p>
-</body></html>"""
+<p>データ領域：<code>/console/api/records</code>（個人アカウントの Basic 認証）</p>
+</body></html>""",
+        headers=NO_STORE,
+    )
 
 
 def parse_basic(request: Request):
@@ -71,31 +78,75 @@ def parse_basic(request: Request):
     except (binascii.Error, UnicodeDecodeError):
         return None
     login_id, sep, password = decoded.partition(":")
-    if not sep:
+    if not sep or not login_id or len(login_id) > 64 or len(password) > 256:
         return None
     return login_id, password
 
 
-def unauthorized(detail: str):
-    return JSONResponse({"detail": detail}, status_code=401, headers={"WWW-Authenticate": 'Basic realm="lab-console"'})
+def write_log(conn, actor, decision, returned_count, client_addr):
+    # 記録層：氏名・電話番号・パスワードは記録しない
+    conn.execute(
+        "INSERT INTO console_access_logs (actor_login_id, endpoint_kind, decision, returned_count, client_addr)"
+        " VALUES (%s, %s, %s, %s, %s)",
+        (actor, "records_list", decision, returned_count, client_addr),
+    )
 
 
-# データ領域：認証はあるが、初期共有アカウントが有効・失敗回数の制限なし・アクセス記録なし
+def deny(status, detail, headers=None):
+    h = dict(NO_STORE)
+    if headers:
+        h.update(headers)
+    return JSONResponse({"detail": detail}, status_code=status, headers=h)
+
+
 @app.get("/console/api/records")
 def console_records(request: Request):
+    client_addr = request.client.host if request.client else None
     cred = parse_basic(request)
-    if cred is None:
-        return unauthorized("authentication_required")
-    login_id, password = cred
-    with db() as conn:
-        row = conn.execute(
-            "SELECT password FROM console_operators WHERE login_id = %s AND is_active",
-            (login_id,),
-        ).fetchone()
-        if row is None or not hmac.compare_digest(row[0].encode("utf-8"), password.encode("utf-8")):
-            return unauthorized("invalid_credentials")
-        rows = conn.execute(
-            f"SELECT {', '.join(RECORD_COLUMNS)} FROM hr_records ORDER BY employee_code"
-        ).fetchall()
+    try:
+        with db() as conn:
+            if cred is None:
+                write_log(conn, None, "denied_unauthenticated", 0, client_addr)
+                return deny(401, "authentication_required", {"WWW-Authenticate": 'Basic realm="lab-console"'})
+
+            login_id, password = cred
+            row = conn.execute(
+                "SELECT is_active, (password_hash = crypt(%s, password_hash)) AS ok,"
+                " (locked_until IS NOT NULL AND locked_until > now()) AS locked"
+                " FROM console_operators WHERE login_id = %s",
+                (password, login_id),
+            ).fetchone()
+
+            # 無効なアカウント（初期共有アカウントなど）と存在しないアカウントは同じ応答で拒否する
+            active = row is not None and bool(row[0])
+            if active and row[2]:
+                write_log(conn, login_id, "denied_locked", 0, client_addr)
+                return deny(429, "too_many_attempts")
+
+            if not active or not row[1]:
+                if active:
+                    conn.execute(
+                        "UPDATE console_operators SET failed_count = failed_count + 1,"
+                        " locked_until = CASE WHEN failed_count + 1 >= %s"
+                        " THEN now() + make_interval(mins => %s) ELSE locked_until END"
+                        " WHERE login_id = %s",
+                        (MAX_FAILED_ATTEMPTS, LOCK_MINUTES, login_id),
+                    )
+                write_log(conn, login_id, "denied_bad_credentials", 0, client_addr)
+                return deny(401, "invalid_credentials", {"WWW-Authenticate": 'Basic realm="lab-console"'})
+
+            conn.execute(
+                "UPDATE console_operators SET failed_count = 0, locked_until = NULL, last_login_at = now()"
+                " WHERE login_id = %s",
+                (login_id,),
+            )
+            rows = conn.execute(
+                f"SELECT {', '.join(RECORD_COLUMNS)} FROM hr_records ORDER BY employee_code"
+            ).fetchall()
+            # 記録が書けない閲覧は止める（記録の後にだけ返す）
+            write_log(conn, login_id, "allowed", len(rows), client_addr)
+    except psycopg.Error:
+        return deny(503, "service_unavailable")
+
     items = [{k: to_json_value(v) for k, v in zip(RECORD_COLUMNS, r)} for r in rows]
-    return {"count": len(items), "items": items}
+    return JSONResponse({"count": len(items), "items": items}, headers=NO_STORE)
