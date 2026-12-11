@@ -25,8 +25,8 @@ RECORD_COLUMNS = (
 NO_STORE = {"Cache-Control": "no-store"}
 
 
-def db():
-    return psycopg.connect(DATABASE_URL, autocommit=True)
+def db(autocommit: bool = False):
+    return psycopg.connect(DATABASE_URL, autocommit=autocommit)
 
 
 def to_json_value(v):
@@ -38,7 +38,7 @@ def to_json_value(v):
 @app.get("/ready")
 def ready():
     try:
-        with db() as conn:
+        with db(autocommit=True) as conn:
             n = conn.execute("SELECT count(*) FROM hr_records").fetchone()[0]
     except psycopg.Error:
         return JSONResponse({"service": SERVICE_ID, "variant": VARIANT, "status": "db_unavailable"}, status_code=503)
@@ -104,31 +104,41 @@ def console_records(request: Request):
     client_addr = request.client.host if request.client else None
     cred = parse_basic(request)
     try:
-        with db() as conn:
+        with db(autocommit=False) as conn:
             if cred is None:
                 write_log(conn, None, "denied_unauthenticated", 0, client_addr)
                 return deny(401, "authentication_required", {"WWW-Authenticate": 'Basic realm="lab-console"'})
 
             login_id, password = cred
             row = conn.execute(
-                "SELECT is_active, (password_hash = crypt(%s, password_hash)) AS ok,"
-                " (locked_until IS NOT NULL AND locked_until > now()) AS locked"
-                " FROM console_operators WHERE login_id = %s",
+                "SELECT is_active,"
+                " (locked_until IS NOT NULL AND locked_until > now()) AS locked,"
+                " CASE WHEN is_active AND (locked_until IS NULL OR locked_until <= now())"
+                "      THEN (password_hash = crypt(%s, password_hash))"
+                "      ELSE FALSE END AS ok"
+                " FROM console_operators WHERE login_id = %s FOR UPDATE",
                 (password, login_id),
             ).fetchone()
 
             # 無効なアカウント（初期共有アカウントなど）と存在しないアカウントは同じ応答で拒否する
             active = row is not None and bool(row[0])
-            if active and row[2]:
+            if active and row[1]:
                 write_log(conn, login_id, "denied_locked", 0, client_addr)
                 return deny(429, "too_many_attempts")
 
-            if not active or not row[1]:
+            if not active or not row[2]:
                 if active:
                     conn.execute(
-                        "UPDATE console_operators SET failed_count = failed_count + 1,"
-                        " locked_until = CASE WHEN failed_count + 1 >= %s"
-                        " THEN now() + make_interval(mins => %s) ELSE locked_until END"
+                        "UPDATE console_operators"
+                        " SET failed_count = CASE"
+                        "         WHEN locked_until IS NOT NULL AND locked_until <= now() THEN 1"
+                        "         ELSE failed_count + 1"
+                        "     END,"
+                        "     locked_until = CASE"
+                        "         WHEN (CASE WHEN locked_until IS NOT NULL AND locked_until <= now() THEN 1 ELSE failed_count + 1 END) >= %s"
+                        "         THEN now() + make_interval(mins => %s)"
+                        "         ELSE NULL"
+                        "     END"
                         " WHERE login_id = %s",
                         (MAX_FAILED_ATTEMPTS, LOCK_MINUTES, login_id),
                     )
@@ -143,7 +153,7 @@ def console_records(request: Request):
             rows = conn.execute(
                 f"SELECT {', '.join(RECORD_COLUMNS)} FROM hr_records ORDER BY employee_code"
             ).fetchall()
-            # 記録が書けない閲覧は止める（記録の後にだけ返す）
+            # 記録が書けない閲覧は同一トランザクションごとロールバックして止める
             write_log(conn, login_id, "allowed", len(rows), client_addr)
     except psycopg.Error:
         return deny(503, "service_unavailable")

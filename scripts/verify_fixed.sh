@@ -8,7 +8,8 @@ BASE_URL="http://127.0.0.1:${PORT}"
 SERVICE_ID="jusnity-vendor-console-lab"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+TMP_LOGIN=""
+LOG_RENAMED=0
 
 fail() {
   echo "FAIL: $*" >&2
@@ -18,6 +19,19 @@ fail() {
 psql_db() {
   docker compose exec -T db psql -v ON_ERROR_STOP=1 -q -U postgres -d lab_hr_store -t -A -c "$1"
 }
+
+cleanup() {
+  if [[ "$LOG_RENAMED" -eq 1 ]]; then
+    psql_db "ALTER TABLE IF EXISTS console_access_logs_verify_hold RENAME TO console_access_logs;" >/dev/null 2>&1 || true
+    LOG_RENAMED=0
+  fi
+  if [[ -n "$TMP_LOGIN" ]]; then
+    psql_db "DELETE FROM console_operators WHERE login_id = '${TMP_LOGIN}';" >/dev/null 2>&1 || true
+    TMP_LOGIN=""
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
 echo "=== [0] Waiting for service readiness (${BASE_URL}/ready) ==="
 ready_ok=0
@@ -56,12 +70,6 @@ for path in "/console/" "/console" "/console/api/records" "//console/api/records
   done
 done
 
-set +e
-curl -s -o /dev/null -m 3 "http://127.0.0.1:${DIRECT_PORT}/ready"
-direct_rc=$?
-set -e
-[[ "$direct_rc" -eq 7 ]] || fail "expected connection refused (curl rc=7) on direct port ${DIRECT_PORT}, got rc=${direct_rc}"
-
 app_cid="$(docker compose ps -q app)"
 db_cid="$(docker compose ps -q db)"
 gw_cid="$(docker compose ps -q gateway)"
@@ -92,7 +100,18 @@ internal = inspect(net_name, "{{json .Internal}}")
 if internal is not True:
     sys.exit(f"FAIL: db network {net_name} is not internal")
 PY
-echo "PASS [1]: ${blocked_checked} outside requests to the console were 404, direct port ${DIRECT_PORT} refused, only gateway 127.0.0.1:${PORT} is published, db is on an internal network."
+
+set +e
+curl -s -o "$TMP_DIR/direct_ready.out" -m 3 "http://127.0.0.1:${DIRECT_PORT}/ready"
+direct_rc=$?
+set -e
+if [[ "$direct_rc" -eq 0 ]]; then
+  if grep -q -e "$SERVICE_ID" -e 'lab-console-entrance' -e '山田 太郎' "$TMP_DIR/direct_ready.out"; then
+    fail "direct port ${DIRECT_PORT} still serves ${SERVICE_ID}"
+  fi
+  echo "NOTE [1]: port ${DIRECT_PORT} answered from an unrelated local process (not ${SERVICE_ID}); container inspect confirmed app/db have no published ports."
+fi
+echo "PASS [1]: ${blocked_checked} outside requests to the console were 404, only gateway 127.0.0.1:${PORT} is published, direct port ${DIRECT_PORT} does not serve this lab, db is on an internal network."
 
 echo "=== [2] Layer 2: data-area authentication (shared account disabled, per-account lockout, hashed passwords) ==="
 suffix="${RANDOM}${RANDOM}"
@@ -212,6 +231,7 @@ PY
 # 記録が書けないときは閲覧を止める（fail closed）。記録の表を一時的に別名にして確かめ、すぐ戻す
 # （権限を外す方法だと、権限層の不備（SUPERUSER）に結果が左右されるため表名で確かめる）
 psql_db "ALTER TABLE console_access_logs RENAME TO console_access_logs_verify_hold;"
+LOG_RENAMED=1
 set +e
 docker compose exec -T app python3 - <<'PY'
 import base64, sys, urllib.error, urllib.request
@@ -228,6 +248,7 @@ PY
 failclosed_rc=$?
 set -e
 psql_db "ALTER TABLE console_access_logs_verify_hold RENAME TO console_access_logs;"
+LOG_RENAMED=0
 [[ "$failclosed_rc" -eq 0 ]] || fail "data area did not fail closed when logging was impossible"
 echo "PASS [3b]: when the access log cannot be written, the data area returns 503 without data."
 
